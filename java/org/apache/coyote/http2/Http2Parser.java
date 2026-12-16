@@ -270,6 +270,20 @@ class Http2Parser {
 
         swallow(streamId, padLength, true, buffer);
 
+        try {
+            // Validate the headers so far
+            hpackDecoder.getHeaderEmitter().validateHeaders();
+        } catch (StreamException se) {
+            // The block has been abandoned and any undecoded bytes left in the
+            // buffer would be decoded as part of the next header block on this
+            // connection. Force clearing of the buffer.
+            // This applies even if this is not the end of the headers as
+            // headersCurrentStream has not been set so any CONTINUATION frames
+            // for this block will be rejected.
+            afterHeadersCompleteCleanUp(true);
+            throw se;
+        }
+
         if (Flags.isEndOfHeaders(flags)) {
             onHeadersComplete(streamId);
         } else {
@@ -439,6 +453,25 @@ class Http2Parser {
 
         if (endOfHeaders) {
             headersCurrentStream = -1;
+        }
+
+        try {
+            // Validate the headers so far
+            hpackDecoder.getHeaderEmitter().validateHeaders();
+        } catch (StreamException se) {
+            if (endOfHeaders) {
+                // As readHeadersFrame(): force clearing of the buffer so that
+                // any undecoded bytes left by the abandoned block cannot leak
+                // into the next header block on this connection.
+                // If this is not the end of the headers, the remainder of the
+                // block will still be read (and swallowed) so the buffer must
+                // be retained.
+                afterHeadersCompleteCleanUp(true);
+            }
+            throw se;
+        }
+
+        if (endOfHeaders) {
             onHeadersComplete(streamId);
         }
     }
@@ -586,11 +619,6 @@ class Http2Parser {
                     Http2Error.COMPRESSION_ERROR);
         }
 
-        // Delay validation (and triggering any exception) until this point
-        // since all the headers still have to be read if a StreamException is
-        // going to be thrown.
-        hpackDecoder.getHeaderEmitter().validateHeaders();
-
         synchronized (output) {
             output.headersEnd(streamId);
 
@@ -600,6 +628,23 @@ class Http2Parser {
             }
         }
 
+        afterHeadersCompleteCleanUp(false);
+    }
+
+
+    /**
+     * Clean-up after the processing of a header block has been completed,
+     * either normally or because the block was abandoned.
+     *
+     * @param clearBuffer Should any undecoded bytes remaining in the header
+     *                    read buffer be discarded?
+     */
+    protected void afterHeadersCompleteCleanUp(boolean clearBuffer) {
+        if (clearBuffer) {
+            // headerReadBuffer is in write mode so this discards any bytes
+            // that have been read but not yet decoded
+            headerReadBuffer.clear();
+        }
         // Reset size for new request if the buffer was previously expanded
         if (headerReadBuffer.capacity() > Constants.DEFAULT_HEADER_READ_BUFFER_SIZE) {
             headerReadBuffer = ByteBuffer.allocate(Constants.DEFAULT_HEADER_READ_BUFFER_SIZE);
